@@ -8,6 +8,7 @@ import os
 import re
 import smtplib
 import ssl
+import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -61,14 +62,35 @@ WEB_FEEDS = [
 
 class DriveVault:
     def __init__(self, sa_json_str):
+        if not sa_json_str:
+            raise RuntimeError("GDRIVE_SERVICE_ACCOUNT_JSON secret is empty.")
         info = json.loads(sa_json_str)
         creds = service_account.Credentials.from_service_account_info(
             info, scopes=["https://www.googleapis.com/auth/drive"]
         )
         self.svc = build("drive", "v3", credentials=creds, cache_discovery=False)
-        self.root_id = self._find_item("SecondBrain", "root", is_folder=True)
+        self.root_id = self._find_shared_root("SecondBrain")
         if not self.root_id:
-            raise RuntimeError("Could not find 'SecondBrain' folder shared with service account.")
+            raise RuntimeError(
+                "Could not find 'SecondBrain' folder. Confirm you shared 'SecondBrain' as Editor with: "
+                + info.get("client_email", "your service account")
+            )
+
+    def _find_shared_root(self, name):
+        safe_name = name.replace("'", "\\'")
+        for scope in ("sharedWithMe = true", "'root' in parents"):
+            q = f"name = '{safe_name}' and {scope} and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+            res = self.svc.files().list(
+                q=q,
+                fields="files(id, name)",
+                pageSize=5,
+                includeItemsFromAllDrives=True,
+                supportsAllDrives=True,
+            ).execute()
+            files = res.get("files", [])
+            if files:
+                return files[0]["id"]
+        return None
 
     def _find_item(self, name, parent_id, is_folder=None):
         safe_name = name.replace("'", "\\'")
@@ -77,7 +99,13 @@ class DriveVault:
             q += " and mimeType = 'application/vnd.google-apps.folder'"
         elif is_folder is False:
             q += " and mimeType != 'application/vnd.google-apps.folder'"
-        res = self.svc.files().list(q=q, fields="files(id, name)", pageSize=5).execute()
+        res = self.svc.files().list(
+            q=q,
+            fields="files(id, name)",
+            pageSize=5,
+            includeItemsFromAllDrives=True,
+            supportsAllDrives=True,
+        ).execute()
         files = res.get("files", [])
         return files[0]["id"] if files else None
 
@@ -93,7 +121,9 @@ class DriveVault:
                     "mimeType": "application/vnd.google-apps.folder",
                     "parents": [curr],
                 }
-                created = self.svc.files().create(body=meta, fields="id").execute()
+                created = self.svc.files().create(
+                    body=meta, fields="id", supportsAllDrives=True
+                ).execute()
                 curr = created["id"]
         return curr
 
@@ -106,7 +136,7 @@ class DriveVault:
         file_id = self._find_item(path_parts[-1], curr, is_folder=False)
         if not file_id:
             return ""
-        req = self.svc.files().get_media(fileId=file_id)
+        req = self.svc.files().get_media(fileId=file_id, supportsAllDrives=True)
         buf = io.BytesIO()
         downloader = MediaIoBaseDownload(buf, req)
         done = False
@@ -122,10 +152,14 @@ class DriveVault:
         if existing_id:
             if not overwrite:
                 return False
-            self.svc.files().update(fileId=existing_id, media_body=media).execute()
+            self.svc.files().update(
+                fileId=existing_id, media_body=media, supportsAllDrives=True
+            ).execute()
             return True
         meta = {"name": filename, "parents": [parent_id]}
-        self.svc.files().create(body=meta, media_body=media, fields="id").execute()
+        self.svc.files().create(
+            body=meta, media_body=media, fields="id", supportsAllDrives=True
+        ).execute()
         return True
 
 
@@ -431,6 +465,7 @@ def write_obsidian_drive(vault, today, now_hm, x_items, web_items, agent_out):
     extra = f" + seed [[{created_seed}]]" if created_seed else ""
     log_text = log_text.rstrip() + f"\n**{now_hm}** - cloud-agent-ingest | Saved [[{note_title}]] ({agent_out['engine']}){extra}\n"
     vault.write_text(log_parts, log_text, overwrite=True)
+    print("Obsidian Drive sync COMPLETE.")
 
 
 def send_email(today, x_items, agent_out):
@@ -491,6 +526,20 @@ if __name__ == "__main__":
     x_items, web_items = fetch_all_items()
     agent_out = run_news_agent(vault, x_items, web_items)
     write_obsidian_drive(vault, today, now_hm, x_items, web_items, agent_out)
-    send_email(today, x_items, agent_out)
-    send_ntfy(today, agent_out)
+
+    errors = []
+    try:
+        send_email(today, x_items, agent_out)
+    except Exception as e:
+        print(f"Email FAILED: {e}", file=sys.stderr)
+        errors.append(f"Email: {e}")
+
+    try:
+        send_ntfy(today, agent_out)
+    except Exception as e:
+        print(f"Push FAILED: {e}", file=sys.stderr)
+        errors.append(f"Push: {e}")
+
+    if errors:
+        sys.exit(1)
     print(f"Cloud run complete: {len(agent_out['ranked_picks'])} curated picks.")
